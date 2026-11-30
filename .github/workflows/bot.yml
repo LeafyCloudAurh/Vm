@@ -4,9 +4,11 @@ name: Deobf Bot
 # só durante a execução. Secrets necessários:
 #   DOWNLOAD_API_KEY  -> a chave da API de download
 #   DISCORD_TOKEN     -> token do bot
+#   GATEWAY_SECRET     -> segredo entre o server.js (aqui) e a API pública (site-render/)
 #   PASTEFY_TOKEN     -> (opcional)
 #   GROQ_API_KEY      -> (opcional) chave do console.groq.com para o comando .ia
-#   MONGO_URI         -> (opcional) string de conexão do MongoDB, para o /resync
+#   MONGO_URI         -> string de conexão do MongoDB (agora também usada pro /resync E pra
+#                         registrar a URL do túnel do Cloudflare, pra API do site encontrar)
 on:
   workflow_dispatch:
   push:
@@ -35,9 +37,13 @@ jobs:
         env:
           KEY: ${{ secrets.DOWNLOAD_API_KEY }}
           DISCORD: ${{ secrets.DISCORD_TOKEN }}
+          GATEWAY: ${{ secrets.GATEWAY_SECRET }}
+          MONGO: ${{ secrets.MONGO_URI }}
         run: |
           [ -n "$KEY" ]     || { echo "::error::Crie o secret DOWNLOAD_API_KEY (a chave da API de download)"; exit 1; }
           [ -n "$DISCORD" ] || { echo "::error::Crie o secret DISCORD_TOKEN"; exit 1; }
+          [ -n "$GATEWAY" ] || { echo "::error::Crie o secret GATEWAY_SECRET (mesmo valor configurado no Render)"; exit 1; }
+          [ -n "$MONGO" ]   || { echo "::error::Crie o secret MONGO_URI (precisa pra API do site achar o túnel)"; exit 1; }
 
       - uses: actions/setup-node@v4
         with:
@@ -119,6 +125,14 @@ jobs:
             && sudo chmod +x /usr/local/bin/lune && lune --version \
             || echo "::warning::Lune nao instalou (Goofyscator ficara indisponivel)."
 
+      - name: Instalar cloudflared (túnel pra API do site chegar no server.js)
+        run: |
+          set -euo pipefail
+          curl -fsSL -o /usr/local/bin/cloudflared \
+            https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64
+          sudo chmod +x /usr/local/bin/cloudflared
+          cloudflared --version
+
       # O teste do Lumora contra o mm2_obf (Luraph v14.9) travado foi removido: o rastreamento
       # mostrou que o script fica só chamando getfenv() pra sempre, sem nenhuma outra operação -
       # não é 1-2 nomes de variável vazando, parece checar a "assinatura" inteira do ambiente
@@ -146,10 +160,11 @@ jobs:
 
       # Logs de repositório público são visíveis a todos: o bot escreve num arquivo
       # e só as últimas linhas (sem IDs/links) aparecem se ele cair.
-      - name: Ligar o bot
+      - name: Ligar o bot (+ server.js e o túnel, em background)
         working-directory: ${{ env.APP_DIR }}
         env:
           DISCORD_TOKEN: ${{ secrets.DISCORD_TOKEN }}
+          GATEWAY_SECRET: ${{ secrets.GATEWAY_SECRET }}
           PASTEFY_TOKEN: ${{ secrets.PASTEFY_TOKEN }}
           GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
           MONGO_URI: ${{ secrets.MONGO_URI }}
@@ -157,6 +172,42 @@ jobs:
           GITHUB_TOKEN: ""
         run: |
           echo "Bot iniciado em $(date -u +%H:%M) UTC"
+
+          # 1) servidor interno do deobf (só escuta em 127.0.0.1, protegido pelo GATEWAY_SECRET)
+          node server.js > "$RUNNER_TEMP/server.log" 2>&1 &
+          for i in $(seq 1 20); do curl -fsS http://127.0.0.1:8787/health >/dev/null 2>&1 && break; sleep 1; done
+
+          # 2) túnel público (quick tunnel - URL muda a cada reinício do workflow)
+          cloudflared tunnel --url http://127.0.0.1:8787 --no-autoupdate > "$RUNNER_TEMP/cloudflared.log" 2>&1 &
+
+          # Espera o cloudflared escrever a URL no log e MOSTRA ela aqui (repositório privado,
+          # só quem tem acesso a este Actions vê este log) - assim dá pra conferir/testar na
+          # hora, em vez de confiar cegamente que o Mongo foi atualizado.
+          TUNNEL_URL=""
+          for i in $(seq 1 30); do
+            TUNNEL_URL=$(grep -oE 'https://[a-z0-9-]+\.trycloudflare\.com' "$RUNNER_TEMP/cloudflared.log" 2>/dev/null | head -n1 || true)
+            [ -n "$TUNNEL_URL" ] && break
+            sleep 1
+          done
+          if [ -n "$TUNNEL_URL" ]; then
+            echo "🌐 Túnel do deobf: $TUNNEL_URL"
+            {
+              echo "### 🌐 Túnel do deobf desta execução"
+              echo
+              echo "\`$TUNNEL_URL\`"
+              echo
+              echo "Muda a cada reinício do workflow. Teste rápido:"
+              echo '```'
+              echo "curl -H \"x-gateway-secret: SEU_GATEWAY_SECRET\" $TUNNEL_URL/health"
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "::warning::O cloudflared não gerou a URL do túnel em 30s. Veja $RUNNER_TEMP/cloudflared.log."
+          fi
+
+          # 3) mantém o Mongo atualizado com a URL atual do túnel, pra API do site (Render/Vercel) achar
+          node tools/register-tunnel.js "$RUNNER_TEMP/cloudflared.log" > "$RUNNER_TEMP/register.log" 2>&1 &
+
           if ! node index.js > "$RUNNER_TEMP/bot.log" 2>&1; then
             echo "::warning::O bot encerrou. Últimas linhas (sem detalhes de usuários):"
             tail -n 12 "$RUNNER_TEMP/bot.log" | sed -E 's/[0-9]{15,}/<id>/g; s/https?:\/\/[^ ]+/<url>/g' | cut -c1-200
